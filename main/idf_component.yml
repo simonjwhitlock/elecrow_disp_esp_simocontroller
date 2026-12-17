@@ -1,0 +1,8 @@
+## Managed dependencies pulled from the ESP Component Registry on first build.
+version: "1.0.0"
+dependencies:
+  idf: ">=5.5"
+  # LVGL v8
+  lvgl/lvgl:
+    version: "^8.4.0"
+    public: true

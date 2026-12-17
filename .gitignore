@@ -1,8 +1,8 @@
-# PlatformIO
-.pio/
-.pioenvs/
-.piolibdeps/
+# ESP-IDF build output
 build/
+sdkconfig
+sdkconfig.old
+managed_components/
 
 # VS Code
 .vscode/
@@ -12,9 +12,5 @@ build/
 .DS_Store
 ._*
 
-# C/C++ build artifacts
-*.o
-*.d
-*.bin
-*.elf
-*.map
+# Language server / clangd cache
+.cache/

@@ -1,0 +1,1340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>ESP32 Gallery</title>
+<!-- Favicon served by the firmware at /favicon.png (built-in PNG, see
+     components/wifi_manager/embed_binary.py). Without this <link>, browsers
+     default to /favicon.ico and the httpd logs a 404 every time the page
+     loads. The type attribute is image/png because that's what the firmware
+     serves - some browsers fall back to octet-stream if the type doesn't
+     match the actual bytes. -->
+<link rel="icon" type="image/png" href="/favicon.png">
+<!--
+  Cropper.js + native browser canvas do all the client-side work: open a local
+  file, crop to square, resize to 466x466, and encode as PNG.
+-->
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/cropperjs@1.6.2/dist/cropper.min.css">
+<script src="https://cdn.jsdelivr.net/npm/cropperjs@1.6.2/dist/cropper.min.js"></script>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+         margin: 0; background: #1a1a1a; color: #eee; }
+  header { background: #2a2a2a; padding: 14px 24px; border-bottom: 1px solid #3a3a3a;
+           display: flex; align-items: center; gap: 16px; }
+  header h1 { margin: 0; font-size: 18px; color: #ffb6c1; }
+  header .dot { width: 8px; height: 8px; border-radius: 50%; background: #555; }
+  header .dot.ok { background: #6f6; }
+  nav.tabs { display: flex; background: #2a2a2a; border-bottom: 1px solid #3a3a3a; }
+  nav.tabs button { flex: 1; background: transparent; color: #999;
+                    border: none; padding: 12px; font-size: 14px; cursor: pointer;
+                    border-bottom: 2px solid transparent; }
+  nav.tabs button.active { color: #ffb6c1; border-bottom-color: #ffb6c1; }
+  nav.tabs button:hover:not(.active) { color: #ddd; }
+  main { padding: 20px 24px; }
+  .tab { display: none; }
+  .tab.active { display: block; }
+  h2 { font-size: 14px; text-transform: uppercase; letter-spacing: 1px;
+       color: #999; margin: 20px 0 10px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr));
+          gap: 12px; }
+  .tile { background: #2a2a2a; border-radius: 8px; overflow: hidden; cursor: pointer;
+          transition: transform 0.15s; border: 2px solid transparent;
+          position: relative; }
+  .tile:hover { transform: scale(1.03); }
+  .tile.selected { border-color: #ffb6c1; }
+  .tile img { width: 100%; aspect-ratio: 1 / 1; object-fit: cover; display: block; }
+  .tile .name { font-size: 12px; padding: 6px 8px; text-align: center; color: #ccc;
+                white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* Per-tile delete button. Sits over the image's top-right corner;
+   * hidden until hover/focus so it doesn't clutter the gallery. */
+  .tile .del { position: absolute; top: 4px; right: 4px; width: 22px; height: 22px;
+               border-radius: 50%; background: rgba(0,0,0,0.6); color: #f66;
+               border: none; font-size: 14px; line-height: 22px; padding: 0;
+               cursor: pointer; opacity: 0; transition: opacity 0.15s;
+               margin: 0; }
+  .tile:hover .del, .tile .del:focus { opacity: 1; }
+  .tile .del:hover { background: #f44; color: #fff; }
+  /* Lightbox overlay for full-size viewing. Hidden until a tile is
+   * tapped; tapping the backdrop or close button closes it. The
+   * image inside is fit to the viewport so 466x466 and 3000x4000
+   * originals both look sensible on a laptop. */
+  #lightbox { position: fixed; inset: 0; background: rgba(0,0,0,0.85);
+              display: none; align-items: center; justify-content: center;
+              z-index: 1000; padding: 24px; box-sizing: border-box; }
+  #lightbox.open { display: flex; }
+  #lightbox img { max-width: 100%; max-height: calc(100vh - 96px);
+                  object-fit: contain; box-shadow: 0 8px 32px rgba(0,0,0,0.6); }
+  #lightbox .caption { position: absolute; bottom: 16px; left: 0; right: 0;
+                       text-align: center; color: #ccc; font-size: 13px; }
+  #lightbox .close { position: absolute; top: 16px; right: 16px; width: 36px;
+                     height: 36px; border-radius: 50%; background: rgba(0,0,0,0.5);
+                     color: #fff; border: none; font-size: 22px; line-height: 32px;
+                     cursor: pointer; padding: 0; }
+  /* Album section header is a flex row so the delete-folder button
+   * can sit next to the album name without breaking the layout. */
+  .album-section h2 { display: flex; align-items: center; gap: 12px;
+                      margin-top: 24px; margin-bottom: 8px; }
+  .album-section .del-folder { background: #2a2a2a; color: #f66;
+                               border: 1px solid #444; padding: 4px 12px;
+                               font-size: 12px; cursor: pointer;
+                               border-radius: 4px; margin: 0; }
+  .album-section .del-folder:hover { background: #f44; color: #fff;
+                                     border-color: #f44; }
+  /* Hide per-image and per-folder delete controls for non-admins.
+   * body.dataset.level is set by loadSession() and is one of "0"
+   * (wearer), "1" (user), "2" (admin). Only admin can mutate the SD
+   * card. The server still enforces this with check_auth(); this
+   * rule is just so non-admins don't see a button that would 403 on
+   * click. */
+  body:not([data-level="2"]) .del,
+  body:not([data-level="2"]) .del-folder { display: none; }
+  /* "Currently on display" panel. Landscape frame in the center,
+   * matching the panel's 800x480 aspect. Shown to everyone; the
+   * wearer view is ONLY this panel, everyone else sees it at the top
+   * of the Browse tab. */
+  .current-display { margin-bottom: 24px; }
+  .current-display h2 { margin: 0 0 12px 0; font-size: 16px;
+                         color: #FFB6C1; font-weight: 600; }
+  .current-display-frame {
+    background: #1a1a1a; border: 1px solid #3a3a3a; border-radius: 8px;
+    aspect-ratio: 800 / 480; max-width: 800px; display: flex;
+    align-items: center; justify-content: center; overflow: hidden;
+  }
+  .current-display-frame img { max-width: 100%; max-height: 100%;
+                                object-fit: contain; display: block; }
+  .current-display-frame .empty { padding: 0; text-align: center; }
+  .current-display-caption { color: #999; font-size: 13px;
+                              margin-top: 8px; font-family: monospace; }
+  /* Wearer (level 0) sees ONLY the currently-displayed image. Hide
+   * the library grid + push-to-display controls entirely. */
+  body[data-level="0"] .library-grid { display: none; }
+  /* Change-password form is visible to any authed user. */
+  .change-pw-block { max-width: 460px; }
+  .empty { color: #666; font-style: italic; padding: 20px 0; }
+  button { background: #ffb6c1; color: #1a1a1a; border: none; padding: 10px 20px;
+           border-radius: 6px; font-size: 14px; font-weight: 600; cursor: pointer;
+           margin-top: 16px; }
+  button.secondary { background: #444; color: #eee; }
+  button:disabled { background: #555; color: #999; cursor: not-allowed; }
+  .status { margin-top: 8px; font-size: 13px; color: #999; min-height: 18px; }
+  .status.ok { color: #6f6; }
+  .status.err { color: #f66; }
+  /* Import tab */
+  .form-row { display: flex; gap: 12px; align-items: center; flex-wrap: wrap;
+              margin: 12px 0; }
+  .form-row label { color: #999; font-size: 13px; min-width: 90px; }
+  select, input[type="text"] { background: #2a2a2a; color: #eee; border: 1px solid #444;
+                                border-radius: 4px; padding: 8px 10px; font-size: 14px;
+                                min-width: 200px; font-family: inherit; }
+  .crop-host { background: #2a2a2a; border-radius: 8px; padding: 12px; margin: 12px 0;
+               min-height: 240px; display: flex; align-items: center;
+               justify-content: center; color: #666; font-style: italic; }
+  .crop-host img { max-width: 100%; max-height: 480px; display: block; }
+  #preview { max-width: 240px; border-radius: 8px; border: 2px solid #444; }
+  /* WiFi tab */
+  #wifi-status { padding: 8px 10px; background: #2a2a2a; border-radius: 4px; }
+  #wifi-status.ok { color: #6f6; background: #2a2a2a; }
+  #wifi-status.err { color: #f66; background: #2a2a2a; }
+  .net-tile { background: #2a2a2a; border-radius: 6px; padding: 10px 12px;
+              display: flex; justify-content: space-between; align-items: center;
+              cursor: pointer; border: 2px solid transparent; transition: border-color 0.1s; }
+  .net-tile:hover { border-color: #444; }
+  .net-tile.selected { border-color: #ffb6c1; }
+  .net-tile .ssid { font-weight: 600; color: #eee; font-size: 14px;
+                    overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .net-tile .rssi { color: #999; font-size: 12px; flex-shrink: 0; margin-left: 12px; }
+  .net-tile .lock { color: #999; margin-left: 6px; font-size: 11px; }
+  .net-tile.open .lock { display: none; }
+</style>
+</head>
+<body>
+
+<!-- Full-resolution lightbox. The tile grid shows thumbs; clicking a
+     tile opens this overlay with the original at full size. The
+     backdrop is a click target to close. -->
+<div id="lightbox" onclick="if (event.target === this) closeLightbox()">
+  <button class="close" onclick="closeLightbox()" aria-label="Close">&times;</button>
+  <img alt="" src="">
+  <div class="caption"></div>
+</div>
+
+<header>
+  <h1>ESP32 Gallery</h1>
+  <div class="dot" id="status-dot"></div>
+  <span id="status-text" style="font-size: 13px; color: #999;">loading…</span>
+  <span id="user-info" style="margin-left:auto; font-size:13px; color:#ccc;"></span>
+  <button id="logout-btn" class="secondary" style="display:none; margin-left:8px;">Log out</button>
+</header>
+
+<nav class="tabs">
+  <button data-tab="browse" class="active">Browse</button>
+  <button data-tab="import" data-min-level="2">Import</button>
+  <button data-tab="wifi" data-min-level="2">WiFi</button>
+  <button data-tab="users" data-min-level="2">Users</button>
+</nav>
+
+<main>
+
+<!-- ====================== BROWSE TAB ====================== -->
+<section id="tab-browse" class="tab active">
+  <!-- "Currently displaying" panel. Wearer (level 0) sees only this -
+       the rest of the Browse tab is hidden for them because the
+       library is for users and admins. Higher levels still see this
+       block at the top of the Browse tab so they can sanity-check
+       what's on the panel without having to look at the hardware. -->
+  <div id="current-display" class="current-display">
+    <h2>Currently on display</h2>
+    <div class="current-display-frame">
+      <img id="current-display-img" alt="" style="display:none;">
+      <p id="current-display-empty" class="empty">No image has been pushed yet.</p>
+    </div>
+    <div class="current-display-caption" id="current-display-caption"></div>
+  </div>
+
+  <!-- "Change my password" - visible to any authed user (wearer,
+       user, admin). The server endpoint /change_password already
+       enforces "non-admins can only change their own password" via
+       users_request_username(), so this form doesn't need a target
+       field - it always changes the current session's password. -->
+  <div class="change-pw-block" style="margin: 24px 0; padding-top: 16px;
+                                       border-top: 1px solid #3a3a3a;">
+    <h2 style="margin-top:0;">Change my password</h2>
+    <div class="form-row">
+      <label for="my-new-pass">New password:</label>
+      <input type="password" id="my-new-pass" maxlength="64">
+    </div>
+    <div class="form-row">
+      <button id="change-pw-btn">Change password</button>
+      <div class="status" id="change-pw-status"></div>
+    </div>
+  </div>
+
+  <!-- Library + push controls. Visible only to users and admins
+       (wearers should not be able to see the rest of the photo
+       library). CSS rule hides the wrapper for body[data-level="0"]. -->
+  <div class="library-grid">
+    <div id="albums-container">
+      <p class="empty">Loading albums from SD card…</p>
+    </div>
+
+    <div style="margin-top: 30px; padding-top: 20px; border-top: 1px solid #3a3a3a;">
+      <button id="push-btn" disabled>Send selected to display</button>
+      <div class="status" id="push-status"></div>
+    </div>
+  </div>
+</section>
+
+<!-- ====================== IMPORT TAB ====================== -->
+<section id="tab-import" class="tab">
+  <h2>Destination folder</h2>
+  <div class="form-row">
+    <label for="album-select">Save to:</label>
+    <select id="album-select"><option>(loading…)</option></select>
+    <button class="secondary" id="new-folder-btn">+ New folder…</button>
+  </div>
+  <div class="form-row" id="new-folder-row" style="display: none;">
+    <label for="new-folder-input">New name:</label>
+    <input type="text" id="new-folder-input" placeholder="e.g. holiday_2024"
+           pattern="[A-Za-z0-9_.-]+" maxlength="32">
+    <button class="secondary" id="create-folder-btn">Create</button>
+    <button class="secondary" id="cancel-folder-btn">Cancel</button>
+    <div class="status" id="folder-status"></div>
+  </div>
+
+  <h2>Source image</h2>
+  <div class="form-row">
+    <label for="file-input">Pick file:</label>
+    <input type="file" id="file-input" accept="image/*">
+  </div>
+  <div class="crop-host" id="crop-host">
+    <span id="crop-placeholder">Pick an image above to start cropping.</span>
+    <img id="source-image" style="display: none;">
+  </div>
+
+  <div class="form-row" style="margin-top: 16px;">
+    <button id="crop-btn" disabled>Crop &amp; resize to 800x480</button>
+    <span id="crop-hint" style="color: #666; font-size: 13px;">Output: PNG @ 800x480</span>
+  </div>
+
+  <h2>Result</h2>
+  <div class="form-row">
+    <img id="preview" alt="">
+    <div>
+      <div style="color: #999; font-size: 13px;">Filename on SD:</div>
+      <div id="result-name" style="font-family: monospace; color: #ffb6c1;">(none yet)</div>
+    </div>
+  </div>
+
+  <div style="margin-top: 16px;">
+    <button id="upload-btn" disabled>Upload to SD card</button>
+    <div class="status" id="upload-status"></div>
+  </div>
+</section>
+
+<!-- ====================== WIFI TAB ====================== -->
+<section id="tab-wifi" class="tab">
+  <h2>Connection</h2>
+  <div id="wifi-status" class="status" style="margin-bottom: 12px;">Checking…</div>
+
+  <div class="form-row">
+    <label for="wifi-ssid">SSID:</label>
+    <input type="text" id="wifi-ssid" placeholder="Network name" maxlength="32">
+  </div>
+  <div class="form-row">
+    <label for="wifi-pass">Password:</label>
+    <input type="password" id="wifi-pass" placeholder="(leave blank for open)" maxlength="64">
+  </div>
+  <div class="form-row">
+    <button id="wifi-save-btn">Save &amp; connect</button>
+    <button class="secondary" id="wifi-scan-btn">Scan for networks</button>
+    <button class="secondary" id="wifi-forget-btn">Forget this network &amp; open setup AP</button>
+    <div class="status" id="wifi-save-status"></div>
+  </div>
+
+  <h2>Available networks</h2>
+  <div id="wifi-networks" class="grid" style="grid-template-columns: 1fr;">
+    <p class="empty">Click "Scan for networks" to populate this list.</p>
+  </div>
+
+  <h2>Device</h2>
+  <div class="form-row">
+    <label for="touch-toggle">
+      <input type="checkbox" id="touch-toggle">
+      Touch input enabled
+    </label>
+    <div class="status" id="touch-toggle-status"></div>
+  </div>
+  <p class="empty">When disabled, the panel will ignore all taps and swipes. Useful if the FT3168 is glitching on the bench.</p>
+</section>
+
+<!-- ====================== USERS TAB (admin only) ====================== -->
+<section id="tab-users" class="tab">
+  <h2>Current users</h2>
+  <div id="users-list" class="status">Loading…</div>
+
+  <h2>Add a user</h2>
+  <div class="form-row">
+    <label for="new-user-name">Username:</label>
+    <input type="text" id="new-user-name" maxlength="32" pattern="[A-Za-z0-9_.-]+">
+  </div>
+  <div class="form-row">
+    <label for="new-user-pass">Password:</label>
+    <input type="password" id="new-user-pass" maxlength="64">
+  </div>
+  <div class="form-row">
+    <label for="new-user-level">Access level:</label>
+    <select id="new-user-level">
+      <option value="0">Wearer (view only)</option>
+      <option value="1">User (can push to display)</option>
+      <option value="2" selected>Admin (full access)</option>
+    </select>
+  </div>
+  <div class="form-row">
+    <button id="new-user-btn">Create user</button>
+    <div class="status" id="new-user-status"></div>
+  </div>
+</section>
+
+</main>
+
+<script>
+/* ============================================================
+ * Shared helpers
+ * ============================================================ */
+function setStatus(elId, msg, kind) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  el.className = 'status' + (kind ? ' ' + kind : '');
+  el.textContent = msg;
+}
+
+async function postJSON(url, body) {
+  const r = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body)
+  });
+  /* 401 = no/bad session. The server has already wiped nothing - it
+   * just rejected the request. Send the user to the login page so they
+   * can re-authenticate. The server's Set-Cookie has not been sent on
+   * this response, so any stale cookie on the browser stays stale until
+   * login_handler overwrites it. We deliberately don't clear it here:
+   * the user's last successful login is still valid on the server
+   * until that session expires, and clearing the cookie client-side
+   * before /login would needlessly log them out elsewhere. */
+  if (r.status === 401) {
+    window.location = '/login';
+    return r;
+  }
+  return r;
+}
+
+async function getJSON(url) {
+  const r = await fetch(url);
+  if (r.status === 401) { window.location = '/login'; return r; }
+  return r;
+}
+
+async function deleteJSON(url) {
+  const r = await fetch(url, { method: 'DELETE' });
+  if (r.status === 401) { window.location = '/login'; return r; }
+  return r;
+}
+
+/* Session + tab gating. Fetched once on page load. The level field
+ * is also written to document.body.dataset.level so CSS can hide
+ * elements with [data-min-level] automatically. */
+let session = { level: 0, username: '' };
+
+async function loadSession() {
+  try {
+    const r = await fetch('/users_me');
+    if (r.ok) {
+      const j = await r.json();
+      session.level = Number(j.level) || 0;
+      session.username = j.username || '';
+    }
+  } catch (e) {
+    /* network blip - leave session at level 0 */
+  }
+  document.body.dataset.level = String(session.level);
+  /* Hide tabs whose required level exceeds the session. */
+  document.querySelectorAll('nav.tabs button[data-min-level]').forEach(btn => {
+    const need = Number(btn.dataset.minLevel) || 0;
+    btn.style.display = (session.level >= need) ? '' : 'none';
+  });
+  /* Header: who + logout button. Show for any authenticated user
+   * (including wearers at level 0). */
+  const info = document.getElementById('user-info');
+  const out  = document.getElementById('logout-btn');
+  if (session.username) {
+    const label = session.level === 2 ? 'admin' : session.level === 1 ? 'user' : 'wearer';
+    info.textContent = 'Signed in: ' + session.username + ' (' + label + ')';
+    out.style.display = '';
+  } else {
+    info.textContent = '';
+    out.style.display = 'none';
+  }
+  /* Wearer (level 0 or 1): the Send-to-display button is a level-1+
+   * feature. Disable it so the UI is honest about what the click will
+   * do. (The server will 401 anyway, but a disabled button doesn't
+   * even let the user try.) */
+  const pushBtn = document.getElementById('push-btn');
+  if (pushBtn && session.level < 1) {
+    pushBtn.disabled = true;
+    pushBtn.title = 'Sign in to push to the display.';
+  }
+  return session;
+}
+
+/* Logout button - sends POST /logout, then reloads to /. The server
+ * invalidates the session; we clear document.cookie to avoid sending
+ * a now-dead token in the next /users_me probe (the server would just
+ * 401 / redirect, but a clean slate is friendlier for debugging). */
+document.getElementById('logout-btn').addEventListener('click', async () => {
+  try { await postJSON('/logout', {}); } catch (e) { /* ignore */ }
+  document.cookie = 'session=; Path=/; Max-Age=0';
+  window.location = '/login';
+});
+
+/* Tiny CSS.escape polyfill - the web UI is just fetched by the
+ * browser on the local network, which is fine, but on the Browse tab
+ * we look up sections by data-album and folder names can contain
+ * characters that break CSS selectors. Built-in CSS.escape is widely
+ * supported but is not in any older WebKit; this minimal shim
+ * backstops it. */
+const cssEscape = window.CSS && CSS.escape
+  ? CSS.escape.bind(CSS)
+  : (s) => String(s).replace(/[^A-Za-z0-9_-]/g, c => '\\' + c.charCodeAt(0).toString(16) + ' ');
+
+/* ============================================================
+ * Tab switching
+ * ============================================================ */
+document.querySelectorAll('nav.tabs button').forEach(btn => {
+  btn.onclick = () => {
+    document.querySelectorAll('nav.tabs button').forEach(b => b.classList.remove('active'));
+    document.querySelectorAll('.tab').forEach(s => s.classList.remove('active'));
+    btn.classList.add('active');
+    document.getElementById('tab-' + btn.dataset.tab).classList.add('active');
+    if (btn.dataset.tab === 'import') refreshAlbums();
+  };
+});
+
+/* ============================================================
+ * BROWSE TAB
+ * ============================================================ */
+let selected = null;
+
+/* Touch a single tile to mark it selected. Other tiles deselect. */
+function selectTile(tile) {
+  document.querySelectorAll('.tile').forEach(t => t.classList.remove('selected'));
+  tile.classList.add('selected');
+  selected = { album: tile.dataset.album, file: tile.dataset.file };
+  const pushBtn = document.getElementById('push-btn');
+  if (pushBtn) pushBtn.disabled = false;
+}
+
+/* Open the full image for a tile in a lightbox overlay. Used as the
+ * primary click action on a Browse tile now that the tile itself
+ * shows only a thumbnail - the user double-clicks or taps "View" to
+ * fetch the original at full resolution. */
+function openLightbox(album, file) {
+  const lb = document.getElementById('lightbox');
+  if (!lb) return;
+  const img = lb.querySelector('img');
+  const cap = lb.querySelector('.caption');
+  /* imgNonce busts the cache so re-opening after a re-upload always
+   * shows the latest bytes, same trick we use on the tile thumbs. */
+  const nonce = ++imgNonce;
+  img.src = '/' + encodeURIComponent(album) + '?file=' +
+             encodeURIComponent(file) + '&v=' + nonce;
+  img.alt = file;
+  cap.textContent = album + ' / ' + file;
+  lb.classList.add('open');
+}
+function closeLightbox() {
+  const lb = document.getElementById('lightbox');
+  if (lb) lb.classList.remove('open');
+}
+
+/* A monotonically increasing nonce that we tack onto every <img src>
+ * so the browser always issues a fresh GET after an upload overwrites
+ * a file. The server sends Cache-Control: public, max-age=10 for
+ * thumbnails - the nonce is what busts the cache for the upload
+ * round-trip. Without it the user would see a cached version of the
+ * previous file for up to 10 s. */
+let imgNonce = 0;
+
+/* Render the files for one album into `grid`. An empty album is rendered
+ * as a placeholder line below the section header so the user still sees
+ * that the album exists - the header is in the parent section element,
+ * so it stays visible regardless.
+ *
+ * Tile images come from the /<album>/thumb/<file> endpoint so the
+ * grid comes up fast even on slow SD cards. The full-resolution
+ * image is only fetched when the user opens the lightbox. */
+function renderAlbum(name, files, grid) {
+  grid.innerHTML = '';
+  if (!files.length) {
+    grid.innerHTML = '<p class="empty">No images yet</p>';
+    return;
+  }
+  const nonce = ++imgNonce;
+  files.forEach(file => {
+    const tile = document.createElement('div');
+    tile.className = 'tile';
+    tile.dataset.album = name;
+    tile.dataset.file = file;
+    tile.innerHTML =
+      '<button class="del" title="Delete this image" aria-label="Delete ' +
+      escapeHtml(file) + '">&times;</button>' +
+      '<img src="/' + encodeURIComponent(name) + '/thumb/' +
+            encodeURIComponent(file) + '?v=' + nonce + '" alt="" loading="lazy">' +
+      '<div class="name">' + escapeHtml(file) + '</div>';
+    /* Single click selects the tile (visual ring + enables "Send
+     * selected to display"). We deliberately do NOT open the lightbox
+     * here - the panel itself doesn't render photos in this build
+     * (display-only mode), so there's no point loading the full
+     * original every time the user marks a selection; the thumb on
+     * the tile is already enough to see what's being chosen. The
+     * lightbox HTML/CSS is still in place in case a future build
+     * wants to surface a "View" button on the tile. */
+    tile.onclick = () => {
+      selectTile(tile);
+    };
+    /* The delete button is a child of the tile, so a click on it would
+     * also bubble up to the tile's onclick (which selects the tile).
+     * stopPropagation() keeps the two concerns separate. */
+    tile.querySelector('.del').onclick = (ev) => {
+      ev.stopPropagation();
+      deleteImage(name, file);
+    };
+    grid.appendChild(tile);
+  });
+}
+
+/* Fetch the file list for one album and refresh its grid (or replace the
+ * loading placeholder) inside its parent element. */
+async function loadAlbum(name, parent) {
+  const grid = parent.querySelector('.grid');
+  try {
+    const r = await fetch('/' + encodeURIComponent(name));
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const files = await r.json();
+    renderAlbum(name, files, grid);
+  } catch (e) {
+    grid.innerHTML = '<p class="empty">Failed to load: ' + e.message + '</p>';
+  }
+}
+
+/* Discover every album on the SD card and render them as separate sections,
+ * each with its own grid. Re-running this rebuilds the Browse tab from
+ * scratch - used on first load and after a new folder has been created. */
+async function loadAllAlbums() {
+  const container = document.getElementById('albums-container');
+  container.innerHTML = '<p class="empty">Loading albums from SD card…</p>';
+  let albums = [];
+  try {
+    const r = await fetch('/albums');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    albums = await r.json();
+  } catch (e) {
+    container.innerHTML = '<p class="empty">Failed to list albums: ' + e.message + '</p>';
+    return;
+  }
+  if (!albums.length) {
+    container.innerHTML = '<p class="empty">No albums on SD card. Use the Import tab to create one.</p>';
+    return;
+  }
+  container.innerHTML = '';
+  /* Sort alphabetically so the order is stable across reloads. */
+  albums.sort();
+  for (const name of albums) {
+    const section = document.createElement('div');
+    section.className = 'album-section';
+    section.dataset.album = name;
+    section.innerHTML =
+      '<h2>' + name +
+      ' <button class="del-folder" title="Delete this folder and all its images" ' +
+      'aria-label="Delete folder ' + escapeHtml(name) + '">Delete folder</button>' +
+      '</h2>' +
+      '<div class="grid"><p class="empty">Loading…</p></div>';
+    container.appendChild(section);
+    /* Wire up the per-folder delete button. */
+    section.querySelector('.del-folder').onclick = () => deleteFolder(name);
+    loadAlbum(name, section);
+  }
+  /* Clear any stale selection - the previously selected tile may have
+   * gone away (folder deleted, file removed). */
+  selected = null;
+  document.getElementById('push-btn').disabled = true;
+}
+
+/* Delete a single image from an album. Confirms with the browser
+ * native dialog (no custom modal needed). On success, removes the
+ * tile from the DOM and clears the "Send to display" selection if
+ * that was the selected file. */
+async function deleteImage(album, file) {
+  if (session.level < 2) {
+    alert('Only admins can delete images.');
+    return;
+  }
+  if (!confirm('Delete "' + file + '" from album "' + album + '"? This cannot be undone.')) {
+    return;
+  }
+  try {
+    const r = await postJSON('/delete_image', { album: album, file: file });
+    if (!r.ok) {
+      const body = await r.text();
+      alert('Delete failed (HTTP ' + r.status + '): ' + body);
+      return;
+    }
+    /* Drop the tile from the DOM. We could re-fetch the album list, but
+     * that costs another round-trip for one image. */
+    const tile = document.querySelector(
+      '.tile[data-album="' + cssEscape(album) + '"][data-file="' + cssEscape(file) + '"]');
+    if (tile) tile.remove();
+    if (selected && selected.album === album && selected.file === file) {
+      selected = null;
+      document.getElementById('push-btn').disabled = true;
+    }
+  } catch (e) {
+    alert('Delete failed: ' + e.message);
+  }
+}
+
+/* Delete an entire album folder and every image inside it. Confirms
+ * with the browser dialog and re-runs loadAllAlbums() on success so
+ * the section disappears from the page. */
+async function deleteFolder(album) {
+  if (session.level < 2) {
+    alert('Only admins can delete folders.');
+    return;
+  }
+  if (!confirm('Delete the album folder "' + album + '" and EVERY image inside it? This cannot be undone.')) {
+    return;
+  }
+  try {
+    const r = await postJSON('/delete_folder', { album: album });
+    if (!r.ok) {
+      const body = await r.text();
+      alert('Delete failed (HTTP ' + r.status + '): ' + body);
+      return;
+    }
+    /* Drop the section from the DOM. */
+    const section = document.querySelector(
+      '.album-section[data-album="' + cssEscape(album) + '"]');
+    if (section) section.remove();
+    /* If this was the selected album, clear the push state. */
+    if (selected && selected.album === album) {
+      selected = null;
+      document.getElementById('push-btn').disabled = true;
+    }
+  } catch (e) {
+    alert('Delete failed: ' + e.message);
+  }
+}
+
+async function checkStatus() {
+  try {
+    /* The /albums endpoint is the most reliable online indicator now
+     * that album routes are folder-specific. */
+    const r = await fetch('/albums');
+    if (r.ok) {
+      document.getElementById('status-dot').classList.add('ok');
+      document.getElementById('status-text').textContent = 'online';
+    } else {
+      document.getElementById('status-text').textContent = 'offline';
+    }
+  } catch (e) {
+    document.getElementById('status-text').textContent = 'offline';
+  }
+}
+
+document.getElementById('push-btn').onclick = async () => {
+  if (!selected) return;
+  setStatus('push-status', 'Sending…');
+  try {
+    const r = await postJSON('/set_display',
+      { image: selected.file, album: selected.album });
+    if (r.ok) setStatus('push-status', 'Sent to display', 'ok');
+    else setStatus('push-status', 'Server rejected (HTTP ' + r.status + ')', 'err');
+  } catch (e) {
+    setStatus('push-status', 'Network error: ' + e.message, 'err');
+  }
+};
+
+/* Initial album loading is triggered after loadSession() below so
+ * wearers (level 0) don't fire unauthorized /albums requests. */
+
+/* ============================================================
+ * IMPORT TAB
+ * ============================================================ */
+const PANEL_W = 800;        /* must match DISP_H_RES */
+const PANEL_H = 480;        /* must match DISP_V_RES */
+let cropper = null;
+let resizedPngBlob = null;  /* Uint8Array view of the resized PNG */
+
+async function refreshAlbums() {
+  const sel = document.getElementById('album-select');
+  sel.innerHTML = '<option>loading…</option>';
+  try {
+    const r = await fetch('/albums');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const list = await r.json();
+    sel.innerHTML = '';
+    if (!list.length) {
+      sel.innerHTML = '<option value="">(no folders yet - create one)</option>';
+      return;
+    }
+    list.forEach(name => {
+      const o = document.createElement('option');
+      o.value = name; o.textContent = name;
+      sel.appendChild(o);
+    });
+  } catch (e) {
+    sel.innerHTML = '<option>error: ' + e.message + '</option>';
+  }
+}
+/* refreshAlbums() is called after loadSession() for admins and on Import tab switch. */
+
+/* Folder creation --------------------------------------------- */
+const newFolderBtn     = document.getElementById('new-folder-btn');
+const newFolderRow     = document.getElementById('new-folder-row');
+const newFolderInput   = document.getElementById('new-folder-input');
+const createFolderBtn  = document.getElementById('create-folder-btn');
+const cancelFolderBtn  = document.getElementById('cancel-folder-btn');
+
+newFolderBtn.onclick = () => {
+  newFolderRow.style.display = 'flex';
+  newFolderInput.focus();
+};
+cancelFolderBtn.onclick = () => {
+  newFolderRow.style.display = 'none';
+  newFolderInput.value = '';
+  setStatus('folder-status', '');
+};
+
+createFolderBtn.onclick = async () => {
+  const name = newFolderInput.value.trim();
+  if (!name) {
+    setStatus('folder-status', 'Please enter a name.', 'err'); return;
+  }
+  if (!/^[A-Za-z0-9_.-]+$/.test(name)) {
+    setStatus('folder-status', 'Letters, digits, _ . - only.', 'err'); return;
+  }
+  setStatus('folder-status', 'Creating…');
+  try {
+    const r = await postJSON('/mkdir', { folder: name });
+    if (r.ok) {
+      setStatus('folder-status', 'Folder "' + name + '" created', 'ok');
+      newFolderRow.style.display = 'none';
+      newFolderInput.value = '';
+      await refreshAlbums();
+      const sel = document.getElementById('album-select');
+      sel.value = name;
+    } else {
+      const body = await r.text();
+      setStatus('folder-status', 'Server: ' + body, 'err');
+    }
+  } catch (e) {
+    setStatus('folder-status', 'Network error: ' + e.message, 'err');
+  }
+};
+
+/* File pick ---------------------------------------------------- */
+const fileInput    = document.getElementById('file-input');
+const sourceImage  = document.getElementById('source-image');
+const cropBtn      = document.getElementById('crop-btn');
+const preview      = document.getElementById('preview');
+const resultName   = document.getElementById('result-name');
+const uploadBtn    = document.getElementById('upload-btn');
+
+fileInput.addEventListener('change', e => {
+  const file = e.target.files[0];
+  if (!file) return;
+
+  const reader = new FileReader();
+  reader.onload = () => {
+    sourceImage.src = reader.result;
+    sourceImage.style.display = 'block';
+    document.getElementById('crop-placeholder').style.display = 'none';
+    if (cropper) cropper.destroy();
+    cropper = new Cropper(sourceImage, {
+      aspectRatio: PANEL_W / PANEL_H,
+      viewMode: 1,
+      dragMode: 'move',
+      autoCropArea: 0.85,
+      responsive: true
+    });
+    cropBtn.disabled = false;
+    resizedPngBlob = null;
+    preview.removeAttribute('src');
+    resultName.textContent = '(none yet)';
+    uploadBtn.disabled = true;
+    setStatus('upload-status', '');
+  };
+  reader.readAsDataURL(file);
+});
+
+cropBtn.onclick = async () => {
+  if (!cropper) return;
+  setStatus('upload-status', 'Cropping & resizing to ' + PANEL_W + 'x' + PANEL_H + '…');
+  cropBtn.disabled = true;
+
+  /* Cropper.js resizes directly to PANEL_W x PANEL_H on the browser
+   * canvas in one pass - no external image-js decode/re-encode needed. */
+  const canvas = cropper.getCroppedCanvas({
+    width: PANEL_W,
+    height: PANEL_H,
+    imageSmoothingEnabled: true,
+    imageSmoothingQuality: 'high'
+  });
+  const blob   = await new Promise(r => canvas.toBlob(r, 'image/png'));
+  const pngBuf = await blob.arrayBuffer();
+
+  resizedPngBlob = new Uint8Array(pngBuf);
+  preview.src = URL.createObjectURL(blob);
+
+  /* Suggest a clean filename from the original, with .png extension. */
+  const orig = fileInput.files[0].name;
+  const stem = orig.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_-]+/g, '_').slice(0, 24);
+  const finalName = (stem || 'image') + '.png';
+  resultName.textContent = finalName;
+  uploadBtn.disabled = false;
+
+  setStatus('upload-status', 'Ready to upload (' + resizedPngBlob.length + ' bytes).', 'ok');
+  cropBtn.disabled = false;
+};
+
+/* Upload ------------------------------------------------------- */
+uploadBtn.onclick = async () => {
+  const folder   = document.getElementById('album-select').value;
+  const filename = resultName.textContent;
+  if (!folder || !filename || filename === '(none yet)') {
+    setStatus('upload-status', 'Choose a folder and an image first.', 'err');
+    return;
+  }
+  if (!resizedPngBlob) {
+    setStatus('upload-status', 'No image to upload.', 'err'); return;
+  }
+
+  setStatus('upload-status', 'Uploading…');
+  uploadBtn.disabled = true;
+  try {
+    /* Stream raw PNG bytes directly (25% smaller than JSON+Base64 and avoids
+     * Base64 encode/decode overhead on both browser and ESP32). */
+    const uploadUrl = '/upload?album=' + encodeURIComponent(folder) +
+                      '&filename=' + encodeURIComponent(filename);
+    const r = await fetch(uploadUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/png' },
+      body: resizedPngBlob
+    });
+    if (r.status === 401) { window.location = '/login'; return; }
+    if (r.ok) {
+      setStatus('upload-status', 'Uploaded "' + filename + '" to /sd/' + folder + '/ (added to gallery)', 'ok');
+      /* Refresh the matching section in the Browse tab. Give the upload
+       * worker a moment to finish writing the thumbnail and rebuilding the
+       * album cache, then refresh so the new tile appears immediately. */
+      const refreshBrowse = () => {
+        const section = document.querySelector('#albums-container .album-section[data-album="' + cssEscape(folder) + '"]');
+        if (section) {
+          loadAlbum(folder, section);
+        } else {
+          loadAllAlbums();
+        }
+        if (typeof refreshAlbums === 'function') refreshAlbums();
+      };
+      setTimeout(refreshBrowse, 600);
+    } else {
+      const body = await r.text();
+      setStatus('upload-status', 'Server: ' + body, 'err');
+      uploadBtn.disabled = false;
+    }
+  } catch (e) {
+    setStatus('upload-status', 'Network error: ' + e.message, 'err');
+    uploadBtn.disabled = false;
+  }
+};
+
+/* ============================================================
+ * WIFI TAB
+ * ============================================================
+ * The firmware exposes three endpoints for the WiFi tab:
+ *   GET  /status    -> JSON { mode: "sta"|"ap", connected: bool,
+ *                           ssid: "...", ip: "..." }
+ *   GET  /scan      -> JSON array of { ssid, rssi, auth }
+ *   POST /connect   -> body { ssid, pass } - saves to NVS and
+ *                       triggers a reconnect; returns immediately.
+ *
+ * The /status endpoint doubles as the source of truth for the header
+ * status dot, replacing the /albums ping that the Browse tab uses today.
+ * Polling /status every few seconds is cheap (no SD card access) and
+ * makes the on-screen connection state always reflect the firmware.
+ */
+
+const wifiStatusEl   = document.getElementById('wifi-status');
+const wifiSsidEl     = document.getElementById('wifi-ssid');
+const wifiPassEl     = document.getElementById('wifi-pass');
+const wifiSaveBtn    = document.getElementById('wifi-save-btn');
+const wifiScanBtn    = document.getElementById('wifi-scan-btn');
+const wifiForgetBtn  = document.getElementById('wifi-forget-btn');
+const wifiNetEl      = document.getElementById('wifi-networks');
+
+/* Pretty-print an authmode integer (WIFI_AUTH_OPEN = 0 ... WIFI_AUTH_WPA3_ENT = 8).
+ * Anything we don't recognise is hidden behind a generic "secured" label
+ * so the UI never shows "auth=12" to the user. */
+function authLabel(auth) {
+  switch (auth) {
+    case 0: return 'open';
+    case 1: return 'WEP';
+    case 2: return 'WPA-PSK';
+    case 3: return 'WPA2-PSK';
+    case 4: return 'WPA+WPA2';
+    case 5: return 'WPA2-Enterprise';
+    case 6: return 'WPA3-PSK';
+    case 7: return 'WPA2+WPA3';
+    case 8: return 'WPA3-Enterprise';
+    default: return 'secured';
+  }
+}
+
+/* Convert a dBm RSSI to a 0-4 bar signal. Standard ladder: -50 great, -60
+ * good, -70 OK, -80 weak, anything worse is one bar. */
+function bars(rssi) {
+  if (rssi >= -50) return 4;
+  if (rssi >= -60) return 3;
+  if (rssi >= -70) return 2;
+  if (rssi >= -80) return 1;
+  return 0;
+}
+
+/* Render the network list. Each entry becomes a tile that fills its SSID
+ * into the form on click. Already-selected SSID is highlighted. */
+function renderNetworks(networks, currentSsid) {
+  if (!networks || !networks.length) {
+    wifiNetEl.innerHTML = '<p class="empty">No networks found.</p>';
+    return;
+  }
+  wifiNetEl.innerHTML = '';
+  /* Sort strongest-first so the most likely candidates are on top. */
+  networks.sort((a, b) => b.rssi - a.rssi);
+  for (const n of networks) {
+    const tile = document.createElement('div');
+    tile.className = 'net-tile' + (n.auth === 0 ? ' open' : '');
+    if (currentSsid && n.ssid === currentSsid) tile.classList.add('selected');
+    const rssi = (n.rssi != null) ? n.rssi : -100;
+    tile.innerHTML =
+      '<div style="min-width:0;">' +
+        '<span class="ssid">' + escapeHtml(n.ssid || '(hidden)') + '</span>' +
+        '<span class="lock">' + (n.auth === 0 ? '' : '\u2022 ' + escapeHtml(authLabel(n.auth))) + '</span>' +
+      '</div>' +
+      '<span class="rssi">' + rssi + ' dBm (' + bars(rssi) + '\u2580)</span>';
+    tile.onclick = () => {
+      wifiSsidEl.value = n.ssid;
+      wifiPassEl.value = '';
+      wifiPassEl.focus();
+      document.querySelectorAll('.net-tile').forEach(t => t.classList.remove('selected'));
+      tile.classList.add('selected');
+    };
+    wifiNetEl.appendChild(tile);
+  }
+}
+
+/* Minimal HTML escaper for the few strings we render from server data. */
+function escapeHtml(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
+}
+
+async function refreshWifiStatus() {
+  try {
+    const r = await fetch('/status');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const s = await r.json();
+    if (s.connected) {
+      wifiStatusEl.textContent = 'Connected to ' + s.ssid + ' (' + s.ip + ')';
+      wifiStatusEl.className = 'status ok';
+      document.getElementById('status-dot').classList.add('ok');
+      document.getElementById('status-text').textContent = 'online';
+      /* Pre-fill the form with the active SSID so the user can edit the
+       * password and re-save without re-typing the name. */
+      if (s.ssid && !wifiSsidEl.value) wifiSsidEl.value = s.ssid;
+    } else if (s.mode === 'ap') {
+      wifiStatusEl.textContent = 'In setup AP mode - SSID "ESP32-Gallery-Config"';
+      wifiStatusEl.className = 'status';
+      document.getElementById('status-text').textContent = 'AP mode';
+    } else {
+      wifiStatusEl.textContent = 'Disconnected';
+      wifiStatusEl.className = 'status err';
+      document.getElementById('status-text').textContent = 'offline';
+    }
+    /* The /status payload includes a touch_enabled flag owned by the
+     * firmware. Sync the checkbox to it on every poll. */
+    const touchToggle = document.getElementById('touch-toggle');
+    if (touchToggle && s.touch_enabled != null) {
+      touchToggle.checked = !!s.touch_enabled;
+    }
+    return s;
+  } catch (e) {
+    wifiStatusEl.textContent = 'Status unavailable: ' + e.message;
+    wifiStatusEl.className = 'status err';
+    return null;
+  }
+}
+
+/* Touch toggle - flip the firmware's touch_bsp_set_enabled() flag. The
+ * choice is persisted to NVS so it survives reboots. POST /touch_toggle
+ * returns {"enabled": <bool>} which we use to confirm the write. */
+const touchToggleEl = document.getElementById('touch-toggle');
+if (touchToggleEl) {
+  touchToggleEl.addEventListener('change', async () => {
+    setStatus('touch-toggle-status', 'Saving…');
+    try {
+      const r = await postJSON('/touch_toggle',
+        { enabled: touchToggleEl.checked });
+      const body = await r.json();
+      if (r.ok && body.enabled != null) {
+        touchToggleEl.checked = !!body.enabled;
+        setStatus('touch-toggle-status',
+          body.enabled ? 'Touch enabled' : 'Touch disabled', 'ok');
+      } else {
+        /* Revert the checkbox if the server rejected the change. */
+        touchToggleEl.checked = !touchToggleEl.checked;
+        setStatus('touch-toggle-status',
+          'Server rejected (HTTP ' + r.status + ')', 'err');
+      }
+    } catch (e) {
+      touchToggleEl.checked = !touchToggleEl.checked;
+      setStatus('touch-toggle-status', 'Network error: ' + e.message, 'err');
+    }
+  });
+}
+
+wifiScanBtn.onclick = async () => {
+  setStatus('wifi-save-status', 'Scanning…');
+  wifiScanBtn.disabled = true;
+  try {
+    const r = await fetch('/scan');
+    if (!r.ok) throw new Error('HTTP ' + r.status);
+    const list = await r.json();
+    const status = await refreshWifiStatus();
+    const current = status && status.ssid ? status.ssid : wifiSsidEl.value;
+    renderNetworks(list, current);
+    setStatus('wifi-save-status', 'Found ' + list.length + ' network' + (list.length === 1 ? '' : 's') + '.', 'ok');
+  } catch (e) {
+    setStatus('wifi-save-status', 'Scan failed: ' + e.message, 'err');
+  } finally {
+    wifiScanBtn.disabled = false;
+  }
+};
+
+wifiSaveBtn.onclick = async () => {
+  const ssid = wifiSsidEl.value.trim();
+  const pass = wifiPassEl.value;
+  if (!ssid) {
+    setStatus('wifi-save-status', 'SSID is required.', 'err');
+    wifiSsidEl.focus();
+    return;
+  }
+  setStatus('wifi-save-status', 'Saving…');
+  wifiSaveBtn.disabled = true;
+  try {
+    const r = await postJSON('/connect', { ssid: ssid, pass: pass });
+    if (r.ok) {
+      setStatus('wifi-save-status', 'Saved. Connecting to "' + ssid + '"…', 'ok');
+      /* Poll status for a few seconds while the firmware reconnects.
+       * 6 attempts at 1.5 s = 9 s, enough for STA to either succeed
+       * or fall back to AP. */
+      for (let i = 0; i < 6; i++) {
+        await new Promise(r => setTimeout(r, 1500));
+        const s = await refreshWifiStatus();
+        if (s && s.connected) {
+          setStatus('wifi-save-status', 'Connected to ' + s.ssid + '.', 'ok');
+          break;
+        }
+      }
+    } else {
+      const body = await r.text();
+      setStatus('wifi-save-status', 'Server: ' + body, 'err');
+    }
+  } catch (e) {
+    setStatus('wifi-save-status', 'Network error: ' + e.message, 'err');
+  } finally {
+    wifiSaveBtn.disabled = false;
+  }
+};
+
+wifiForgetBtn.onclick = async () => {
+  /* Confirm before doing anything destructive - the user's existing
+   * browser session will lose connectivity right after this fires. */
+  if (!confirm('Forget the saved WiFi network and switch to setup AP mode?\n\nYou will need to reconnect to "ESP32-Gallery-Config" to administer the board.')) {
+    return;
+  }
+  setStatus('wifi-save-status', 'Disconnecting…');
+  wifiForgetBtn.disabled = true;
+  wifiSaveBtn.disabled = true;
+  wifiScanBtn.disabled = true;
+  try {
+    /* fetch() may throw "Failed to fetch" if the WiFi teardown races
+     * the response - we don't care, the disconnect already happened
+     * server-side. Swallow and proceed to the AP reconnect. */
+    try {
+      await fetch('/disconnect', { method: 'POST' });
+    } catch (e) {
+      /* expected if the link dropped mid-request */
+    }
+    /* The AP is now up at 192.168.4.1. Tell the user. The browser tab
+     * itself is still pointed at the old STA IP and won't be able to
+     * load anything else until they reconnect to the AP WiFi and
+     * refresh. */
+    setStatus('wifi-save-status',
+      'Saved network forgotten. Connect to "ESP32-Gallery-Config" WiFi ' +
+      '(password "elephanttrunk") and visit http://192.168.4.1 to reconfigure.',
+      'ok');
+    wifiStatusEl.textContent = 'Switched to setup AP mode - SSID "ESP32-Gallery-Config"';
+    wifiStatusEl.className = 'status';
+    document.getElementById('status-text').textContent = 'AP mode';
+    /* Disable the form since there's nothing to "save" while in AP mode. */
+    wifiSsidEl.value = '';
+    wifiPassEl.value = '';
+  } catch (e) {
+    setStatus('wifi-save-status', 'Disconnect failed: ' + e.message, 'err');
+  } finally {
+    /* Keep these disabled - we're in AP mode, no point retrying. The
+     * user will need to reload after connecting to the AP. */
+  }
+};
+
+/* Auto-refresh status when the WiFi tab is opened, plus a periodic
+ * background refresh so the header dot reflects reality even when the
+ * user is sitting on Browse/Import. */
+document.querySelector('nav.tabs button[data-tab="wifi"]').addEventListener('click', () => {
+  refreshWifiStatus();
+});
+
+/* Session bootstrap: figure out who we are, show/hide tabs to match,
+ * then kick off the rest of the page. We do this *before* the status
+ * polling so the header reflects the user identity on first paint. */
+loadSession().then(() => {
+  if (session.level >= 1) loadAllAlbums();
+  if (session.level >= 2) refreshAlbums();
+  refreshWifiStatus();
+  refreshCurrentDisplay();
+  /* Pause background polling when the browser tab is hidden to save ESP32
+   * sockets/CPU, and immediately refresh when the user switches back. */
+  setInterval(() => { if (!document.hidden) refreshWifiStatus(); }, 5000);
+  setInterval(() => { if (!document.hidden) refreshCurrentDisplay(); }, 5000);
+  document.addEventListener('visibilitychange', () => {
+    if (!document.hidden) {
+      refreshWifiStatus();
+      refreshCurrentDisplay();
+    }
+  });
+});
+
+/* "Currently on display" panel. Fetches /current_image and only updates
+ * img.src when the displayed path or server version counter `v` changes
+ * (avoiding re-downloading the full PNG every 5 seconds while idle). */
+let lastDisplayedPath = null;
+let lastDisplayedVersion = null;
+async function refreshCurrentDisplay() {
+  try {
+    const r = await fetch('/current_image', { cache: 'no-store' });
+    if (!r.ok) return;
+    const j = await r.json();
+    const nextPath = (j && j.path) ? j.path : '';
+    const nextVer  = (j && j.v != null) ? j.v : 0;
+    if (nextPath === lastDisplayedPath && nextVer === lastDisplayedVersion) {
+      return;
+    }
+    lastDisplayedPath = nextPath;
+    lastDisplayedVersion = nextVer;
+
+    const img = document.getElementById('current-display-img');
+    const empty = document.getElementById('current-display-empty');
+    const cap = document.getElementById('current-display-caption');
+    if (nextPath) {
+      img.src = '/' + encodeURIComponent(j.album) + '?file=' +
+                 encodeURIComponent(j.file) + '&v=' + nextVer;
+      img.style.display = '';
+      if (empty) empty.style.display = 'none';
+      if (cap) cap.textContent = j.album + ' / ' + j.file;
+    } else {
+      img.removeAttribute('src');
+      img.style.display = 'none';
+      if (empty) empty.style.display = '';
+      if (cap) cap.textContent = '';
+    }
+  } catch (e) {
+    /* network blip - leave the last image on screen */
+  }
+}
+
+/* Users-tab data fetch (admin only - loadSession hides the tab if
+ * the level isn't high enough, but we still fetch in case the admin
+ * reaches the tab via direct URL; loadSession's redirect would have
+ * caught a real unauthenticated user). */
+document.querySelector('nav.tabs button[data-tab="users"]').addEventListener('click', () => {
+  if (session.level >= 2) refreshUsersList();
+});
+
+/* USERS TAB ------------------------------------------------------- */
+const LEVEL_NAMES = { 0: 'wearer', 1: 'user', 2: 'admin' };
+
+async function refreshUsersList() {
+  const box = document.getElementById('users-list');
+  box.textContent = 'Loading…';
+  try {
+    const r = await getJSON('/users');
+    if (!r.ok) { box.textContent = 'Server: HTTP ' + r.status; return; }
+    const list = await r.json();
+    if (!Array.isArray(list) || list.length === 0) {
+      box.textContent = '(no users)';
+      return;
+    }
+    const tbl = document.createElement('table');
+    tbl.style.cssText = 'width:100%; border-collapse: collapse;';
+    const head = document.createElement('tr');
+    head.innerHTML = '<th style="text-align:left; padding:6px; border-bottom:1px solid #3a3a3a;">User</th>'
+                   + '<th style="text-align:left; padding:6px; border-bottom:1px solid #3a3a3a;">Level</th>'
+                   + '<th style="text-align:right; padding:6px; border-bottom:1px solid #3a3a3a;">Action</th>';
+    tbl.appendChild(head);
+    list.forEach(u => {
+      const tr = document.createElement('tr');
+      const lvlName = LEVEL_NAMES[u.l] !== undefined ? LEVEL_NAMES[u.l] : ('lvl ' + u.l);
+      tr.innerHTML = '<td style="padding:6px;">' + escapeHTML(u.u) + '</td>'
+                   + '<td style="padding:6px;">' + lvlName + '</td>'
+                   + '<td style="padding:6px; text-align:right;">'
+                   +   '<button class="secondary" data-del-user="' + escapeHTML(u.u) + '">Delete</button>'
+                   + '</td>';
+      tbl.appendChild(tr);
+    });
+    box.textContent = '';
+    box.appendChild(tbl);
+    /* Wire up delete buttons (delegation by walking the new table). */
+    box.querySelectorAll('button[data-del-user]').forEach(b => {
+      b.addEventListener('click', () => deleteUser(b.dataset.delUser));
+    });
+  } catch (e) {
+    box.textContent = 'Network error: ' + e.message;
+  }
+}
+
+function escapeHTML(s) {
+  return String(s).replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  })[c]);
+}
+
+async function deleteUser(name) {
+  if (!confirm('Delete user "' + name + '"? This cannot be undone.')) return;
+  try {
+    const r = await deleteJSON('/users?u=' + encodeURIComponent(name));
+    if (r.ok) {
+      refreshUsersList();
+    } else {
+      const t = await r.text();
+      alert('Delete failed: HTTP ' + r.status + ' ' + t);
+    }
+  } catch (e) {
+    alert('Network error: ' + e.message);
+  }
+}
+
+document.getElementById('new-user-btn').addEventListener('click', async () => {
+  const u = document.getElementById('new-user-name').value.trim();
+  const p = document.getElementById('new-user-pass').value;
+  const l = Number(document.getElementById('new-user-level').value);
+  if (!u || !p) { setStatus('new-user-status', 'Username and password required.', 'err'); return; }
+  if (p.length < 4) { setStatus('new-user-status', 'Password too short (min 4).', 'err'); return; }
+  setStatus('new-user-status', 'Creating…');
+  try {
+    const r = await postJSON('/users', { u: u, p: p, l: l });
+    if (r.ok) {
+      setStatus('new-user-status', 'Created "' + u + '".', 'ok');
+      document.getElementById('new-user-name').value = '';
+      document.getElementById('new-user-pass').value = '';
+      refreshUsersList();
+    } else {
+      const t = await r.text();
+      setStatus('new-user-status', 'Server: HTTP ' + r.status + ' ' + t, 'err');
+    }
+  } catch (e) {
+    setStatus('new-user-status', 'Network error: ' + e.message, 'err');
+  }
+});
+
+document.getElementById('change-pw-btn').addEventListener('click', async () => {
+  const np = document.getElementById('my-new-pass').value;
+  if (!np) { setStatus('change-pw-status', 'Enter a new password.', 'err'); return; }
+  if (np.length < 4) { setStatus('change-pw-status', 'New password too short (min 4).', 'err'); return; }
+  setStatus('change-pw-status', 'Changing…');
+  try {
+    /* The server endpoint takes a fresh password - it doesn't verify
+     * the old one (anyone authed can hit it). We send {p: <new>} and
+     * the server updates the current session's username. */
+    const r = await postJSON('/change_password', { p: np });
+    if (r.ok) {
+      setStatus('change-pw-status', 'Password changed.', 'ok');
+      document.getElementById('my-new-pass').value = '';
+    } else {
+      const t = await r.text();
+      setStatus('change-pw-status', 'Server: HTTP ' + r.status + ' ' + t, 'err');
+    }
+  } catch (e) {
+    setStatus('change-pw-status', 'Network error: ' + e.message, 'err');
+  }
+});
+
+/* ESC closes the lightbox. Mousetrap-style key handling, no library. */
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeLightbox();
+});
+</script>
+</body>
+</html>
